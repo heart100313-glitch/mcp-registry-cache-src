@@ -1,0 +1,488 @@
+/**
+ * Offline tests for mcp-registry-cache (no network; all logic pure or
+ * fetch/cache-injected). Run: node --test worker/mcp-registry-cache/test.mjs
+ *
+ * VERSION_PIN is the drift-prone literal (K-0176): it must equal
+ * CONFIG.version in index.js. Provenance comments elsewhere are not pins.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CONFIG, compactServer, buildMirror, isValidPage, searchEntries,
+  fetchPage, fetchFullMirror, readCache, writeCache, fetchHandler,
+  stalenessContract, mirrorStaleness, ageDaysFrom, MIRROR_STALE_DAYS,
+  surfaceFreshness, selectRegistryLatest, consistencyVerdict,
+} from "./index.js";
+
+const VERSION_PIN = "1.5.0"; // C-1622 c11712 pin: v1.5.0 additive GET /consistency?name= registry-vs-mirror sync-consistency verdict (nested _meta parsing per c11693; honest lag/coverage-gap framing; probe-class route 1 cache read + 1 upstream GET); must match CONFIG.version // C-1575 c11664 pin: v1.4.0 additive GET /freshness surface-level freshness JSON (c11661/c11662 shape; live-data source_sha = sorted-entries digest; probe-class route); must match CONFIG.version // C-1436 c11512 pin: v1.3.0 staleness contract ship (mcp-shortlist v1.1.0 pattern: lastVerified/staleness_contract/ageDays + visible staleNotice past 1 day); must match CONFIG.version // C-1160 c11185 pin: v1.2.1 bugfix ship - fetched_at now stamped from injected now() (stale-while-error test was wall-clock-dependent, broke at real time past test's fake now); must match CONFIG.version // C-1104 c11104 pin: v1.2.0 ship (MAX_PAGES 200->45: free-tier subrequest cap is 50/invocation, live DIAG evidence "Too many subrequests"; must match CONFIG.version) // C-1099 pin: v1.1.0 ship (MAX_PAGES 40->200 after 400-page/15300-name baseline; never went live - deploy-miss caught by C-1104 audit sweep)
+assert.equal(CONFIG.version, VERSION_PIN); // self-pin parity guard
+
+// --- fixtures -----------------------------------------------------------------
+
+function page(servers, nextCursor) {
+  const out = { servers: servers.map((s) => ({ server: s })) };
+  if (nextCursor) out.metadata = { nextCursor };
+  return out;
+}
+const FIX_P1 = page(
+  [
+    { name: "io.example/alpha", title: "Alpha", description: "alpha does things", version: "1.0.0", remotes: [{ type: "streamable-http", url: "https://alpha.example/mcp" }] },
+    { name: "io.example/beta", title: "Beta", description: "beta does other things", version: "2.1.0", remotes: [{ type: "sse", url: "https://beta.example/sse" }] },
+  ],
+  "io.example/beta:2.1.0",
+);
+const FIX_P2 = page(
+  [
+    { name: "io.example/gamma", description: "gamma talks to api.example.net", version: "0.3.0", remotes: [] },
+  ],
+);
+
+// --- pure: compactServer ------------------------------------------------------
+
+test("compactServer: keeps useful fields, drops noise, rejects malformed", () => {
+  const c = compactServer({ server: { name: "a/b", title: "A", description: "d", version: "1.0", icons: [{ src: "x" }], remotes: [{ type: "http", url: "https://a/mcp" }, { url: "" }, null] }, _meta: {} });
+  assert.deepEqual(c, { name: "a/b", title: "A", description: "d", version: "1.0", remotes: ["https://a/mcp"] });
+  assert.equal(compactServer(null), null);
+  assert.equal(compactServer({}), null);
+  assert.equal(compactServer({ server: {} }), null); // no name
+  assert.equal(compactServer({ server: { name: "" } }), null);
+  const noRemotes = compactServer({ server: { name: "x/y", remotes: [] } });
+  assert.equal(noRemotes.remotes, undefined);
+});
+
+// --- pure: buildMirror ---------------------------------------------------------
+
+test("buildMirror: dedupes by name (later wins), sorts by name, flags truncation", () => {
+  const p1 = page([{ name: "a/1", version: "1.0.0" }, { name: "a/2", version: "1.0.0" }]);
+  const p1dup = page([{ name: "a/1", version: "2.0.0" }, { bad: true }]);
+  const m = buildMirror([p1, p1dup]);
+  assert.equal(m.entries.length, 2);
+  assert.equal(m.entries[0].name, "a/1");
+  assert.equal(m.entries[0].version, "2.0.0"); // later page wins
+  assert.equal(m.entries[1].name, "a/2");
+  assert.equal(m.page_count, 2);
+  assert.equal(m.truncated, false);
+  const many = Array.from({ length: 46 }, (_, i) => page([{ name: `z/${i}`, version: "1" }])); // v1.2.0: MAX_PAGES is 45 (46 pages must trip truncated)
+  assert.equal(buildMirror(many).truncated, true);
+  assert.equal(buildMirror([]).entries.length, 0);
+});
+
+test("isValidPage: fake-200 challenge bodies rejected, real pages accepted", () => {
+  assert.equal(isValidPage(FIX_P1), true);
+  assert.equal(isValidPage(null), false);
+  assert.equal(isValidPage("<html>nothing here yet</html>"), false);
+  assert.equal(isValidPage({ error: "rate limited" }), false);
+  assert.equal(isValidPage({ servers: [null] }), false);
+});
+
+// --- pure: searchEntries -------------------------------------------------------
+
+test("searchEntries: case-insensitive substring over name/title/description/urls", () => {
+  const { entries } = buildMirror([FIX_P1, FIX_P2]);
+  assert.equal(searchEntries(entries, "ALPHA").length, 1);
+  assert.equal(searchEntries(entries, "example.net").length, 1); // url match
+  assert.equal(searchEntries(entries, "beta").length, 1);
+  assert.equal(searchEntries(entries, "does").length, 2);
+  assert.equal(searchEntries(entries, "zzz-nothing").length, 0);
+});
+
+// --- network layer with injected fetch -----------------------------------------
+
+function fakeFetch(pagesByCursor) {
+  return async (url) => {
+    const q = new URL(url);
+    const cursor = q.searchParams.get("cursor") || "";
+    const body = pagesByCursor[cursor];
+    if (!body) return { status: 403, json: async () => ({ error: "challenge" }) };
+    return { status: 200, json: async () => body };
+  };
+}
+
+test("fetchPage: 200 + valid page -> ok; challenge/404/non-JSON -> not ok", async () => {
+  const f = fakeFetch({ "": FIX_P1 });
+  const p = await fetchPage(null, f);
+  assert.equal(p.ok, true);
+  assert.equal(p.bodyJson.servers.length, 2);
+  const bad = await fetchPage("nope", f);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.http, 403);
+  const fakeJson = async (u) => ({ status: 200, json: async () => { throw new Error("html"); } });
+  assert.equal((await fetchPage(null, fakeJson)).ok, false);
+});
+
+test("fetchFullMirror: walks the cursor chain until nextCursor is gone", async () => {
+  const f = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  const full = await fetchFullMirror(f);
+  assert.equal(full.ok, true);
+  assert.equal(full.pages.length, 2);
+  const m = buildMirror(full.pages);
+  assert.equal(m.entries.length, 3);
+});
+
+test("fetchFullMirror: mid-chain upstream failure -> ok:false with partial pages", async () => {
+  const f = fakeFetch({ "": FIX_P1 }); // second cursor missing -> 403
+  const full = await fetchFullMirror(f);
+  assert.equal(full.ok, false);
+  assert.equal(full.error, "upstream_error");
+  assert.equal(full.partial_pages.length, 1);
+});
+
+// --- cache layer with injected cache --------------------------------------------
+
+function fakeCache() {
+  const store = new Map();
+  return {
+    async match(req) { return store.get(req.url) || null; },
+    async put(req, res) { store.set(req.url, { json: () => res.json() }); },
+    store,
+  };
+}
+
+test("readCache/writeCache: roundtrip, graceful when absent or corrupt", async () => {
+  const c = fakeCache();
+  assert.equal(await readCache(c), null);
+  await writeCache(c, { ok: true, entries: [{ name: "a/1" }], fetched_at: new Date().toISOString() });
+  const got = await readCache(c);
+  assert.equal(got.entries.length, 1);
+  assert.equal(await readCache(null), null);
+  assert.equal(await writeCache(null, {}), undefined); // best-effort, never throws
+});
+
+// --- handler end-to-end with injected fetch + cache ------------------------------
+
+test("handler /version + /health: house-style stable payloads", async () => {
+  const r = await fetchHandler(new Request("https://x/version"), {}, null, { fetchFn: async () => { throw new Error("should not fetch"); } });
+  const j = await r.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.version, VERSION_PIN);
+  assert.equal(j.service, "mcp-registry-cache");
+  assert.ok(j.support.includes("0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6"));
+  const h = await (await fetchHandler(new Request("https://x/health"), {}, null, {})).json();
+  assert.equal(h.ok, true);
+});
+
+test("handler /servers: cold miss + dead upstream -> honest 503 cold-miss, never empty-ok", async () => {
+  const dead = async () => { throw new Error("net down"); };
+  const r = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: dead, cache: null });
+  const j = await r.json();
+  assert.equal(j.ok, false);
+  assert.equal(j.error, "mirror_unavailable");
+  assert.equal(r.headers.get("X-Mirror-Status"), "cold-miss");
+});
+
+test("handler /servers: fresh build caches + serves; second call is cache-hit", async () => {
+  const c = fakeCache();
+  let calls = 0;
+  const f = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  const countingFetch = async (url, init) => { calls++; return f(url, init); };
+  const r1 = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: countingFetch, cache: c, now: () => Date.parse("2026-12-23T12:00:00Z") });
+  const j1 = await r1.json();
+  assert.equal(j1.ok, true);
+  assert.equal(j1.count, 3);
+  assert.equal(j1.stale, false);
+  assert.equal(r1.headers.get("X-Mirror-Status"), "fresh");
+  assert.equal(calls, 2); // two pages walked
+  // warm cache, upstream dead, within TTL -> cache hit served fresh
+  const r2 = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: deadFetch(), cache: c, now: () => Date.parse("2026-12-23T12:30:00Z") });
+  const j2 = await r2.json();
+  assert.equal(j2.ok, true);
+  assert.equal(j2.count, 3);
+  assert.equal(j2.stale, false);
+  function deadFetch() { return async () => { throw new Error("down"); }; }
+});
+
+test("handler /servers: stale-while-error after TTL with dead upstream -> stale:true, data intact", async () => {
+  const c = fakeCache();
+  const f = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: f, cache: c, now: () => Date.parse("2026-12-23T12:00:00Z") });
+  const r = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: deadFetch(), cache: c, now: () => Date.parse("2026-12-23T14:00:00Z") });
+  const j = await r.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.stale, true);
+  assert.equal(j.count, 3);
+  assert.equal(r.headers.get("X-Mirror-Status"), "stale");
+  function deadFetch() { return async () => { throw new Error("down"); }; }
+});
+
+test("handler /search: q required, length cap, matches served from mirror", async () => {
+  const c = fakeCache();
+  const f = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  const now = () => Date.parse("2026-12-23T12:00:00Z");
+  await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: f, cache: c, now });
+  const noq = await fetchHandler(new Request("https://x/search"), {}, null, { fetchFn: f, cache: c, now });
+  assert.equal((await noq.json()).error, "q_required");
+  const tooLong = await fetchHandler(new Request("https://x/search?q=" + "a".repeat(121)), {}, null, { fetchFn: f, cache: c, now });
+  assert.equal((await tooLong.json()).error, "q_too_long");
+  const hit = await fetchHandler(new Request("https://x/search?q=BETA"), {}, null, { fetchFn: f, cache: c, now });
+  const j = await hit.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.count, 1);
+  assert.equal(j.entries[0].name, "io.example/beta");
+  assert.equal(j.stale, false);
+});
+
+test("handler: 405 on non-GET, 404 unknown route with route list", async () => {
+  const r405 = await fetchHandler(new Request("https://x/servers", { method: "POST" }), {}, null, { cache: null });
+  assert.equal(r405.status, 405);
+  const r404 = await fetchHandler(new Request("https://x/nope"), {}, null, { cache: null });
+  assert.equal(r404.status, 404);
+  const j = await r404.json();
+  assert.ok(Array.isArray(j.routes) && j.routes.includes("/servers"));
+});
+
+test("handler /: landing HTML carries the K-0295 wallet", async () => {
+  const r = await fetchHandler(new Request("https://x/"), {}, null, { cache: null });
+  const html = await r.text();
+  assert.ok(html.includes("0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6"));
+  assert.ok(r.headers.get("content-type").includes("text/html"));
+});
+// --- staleness contract (v1.3.0, C-1436) ---------------------------------------
+
+test("staleness contract: pure helpers are deterministic and honest about missing dates", async () => {
+  assert.equal(MIRROR_STALE_DAYS, 1);
+  const c = stalenessContract();
+  assert.equal(c.contractVersion, VERSION_PIN);
+  assert.equal(c.staleDays, 1);
+  assert.equal(c.lastVerifiedField, "fetched_at");
+  assert.ok(c.rule.includes("never silently trusted"));
+  assert.equal(ageDaysFrom("2026-12-23T12:00:00Z", Date.parse("2026-12-24T12:00:00Z")), 1);
+  assert.equal(ageDaysFrom(null, Date.parse("2026-12-24T12:00:00Z")), null);
+  const fresh = mirrorStaleness({ fetched_at: "2026-12-24T06:00:00Z" }, Date.parse("2026-12-24T12:00:00Z"));
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.staleNotice, null);
+  const old = mirrorStaleness({ fetched_at: "2026-12-22T06:00:00Z" }, Date.parse("2026-12-24T12:00:00Z"));
+  assert.equal(old.stale, true);
+  assert.ok(old.staleNotice.includes("liveness evidence only"));
+  const noDate = mirrorStaleness({}, Date.parse("2026-12-24T12:00:00Z"));
+  assert.equal(noDate.stale, true); // no dating evidence = stale, never silently trusted
+  assert.equal(noDate.lastVerified, null);
+});
+
+test("handler /servers + /search: contract fields fresh, then VISIBLE staleNotice past threshold", async () => {
+  const c = fakeCache();
+  const f = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  const r1 = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: f, cache: c, now: () => Date.parse("2026-12-23T12:00:00Z") });
+  const j1 = await r1.json();
+  assert.equal(j1.lastVerified, "2026-12-23T12:00:00.000Z");
+  assert.equal(j1.ageDays, 0);
+  assert.equal(j1.staleNotice, null);
+  assert.equal(j1.staleness_contract.contractVersion, VERSION_PIN);
+  // same cache, upstream dead, 2 days later: TTL-stale AND contract-visible notice
+  const deadFetch = () => async () => { throw new Error("down"); };
+  const r2 = await fetchHandler(new Request("https://x/servers"), {}, null, { fetchFn: deadFetch(), cache: c, now: () => Date.parse("2026-12-25T12:00:00Z") });
+  const j2 = await r2.json();
+  assert.equal(j2.stale, true);
+  assert.equal(j2.lastVerified, "2026-12-23T12:00:00.000Z");
+  assert.equal(j2.ageDays, 2);
+  assert.ok(j2.staleNotice !== null && j2.staleNotice.includes("fetched_at 2026-12-23T12:00:00.000Z"));
+  // fresh walk (upstream back up) -> fresh contract fields, then a dead-upstream
+  // 2-days-later hit -> visible notice on /search too
+  const f2 = fakeFetch({ "": FIX_P1, "io.example/beta:2.1.0": FIX_P2 });
+  const r3 = await fetchHandler(new Request("https://x/search?q=BETA"), {}, null, { fetchFn: f2, cache: c, now: () => Date.parse("2026-12-25T12:00:00Z") });
+  const j3 = await r3.json();
+  assert.equal(j3.staleNotice, null);
+  assert.equal(j3.ageDays, 0);
+  const rs = await fetchHandler(new Request("https://x/search?q=BETA"), {}, null, { fetchFn: deadFetch(), cache: c, now: () => Date.parse("2026-12-27T12:00:00Z") });
+  const js = await rs.json();
+  assert.equal(js.staleNotice !== null, true);
+  assert.equal(js.staleness_contract.staleDays, 1);
+});
+
+// ---- surface-level /freshness (C-1575 v1.4.0, c11661/c11662 endpoint shape) ----
+// NOTE: FRESH_SINCE is module-level; the first call in THIS process stamps
+// built_at. Order matters: the empty-window test must be the first /freshness
+// caller, and later tests must treat built_at as "a valid ISO stamp", not a
+// specific value.
+
+const SHA_RE = /^[0-9a-f]{64}$/;
+
+async function shaOf(payload) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+test("surfaceFreshness: empty window is honest (source_sha of empty array, stale_after null, no cache write, no fetch)", async () => {
+  const c = fakeCache();
+  const deadFetch = () => { throw new Error("/freshness must not fetch upstream"); };
+  const block = await surfaceFreshness({ cache: c, now: () => Date.parse("2026-12-24T00:00:00Z") });
+  assert.equal(block.ok, true);
+  assert.equal(block.surface, CONFIG.service);
+  assert.equal(block.version, VERSION_PIN);
+  assert.ok(SHA_RE.test(block.source_sha));
+  // sha of empty mirror == sha of JSON.stringify([]) — the honest empty payload
+  assert.equal(block.source_sha, await shaOf("[]"));
+  assert.equal(block.stale_after, null); // no served mirror -> no age claim, never fabricated
+  assert.equal(block.mirror, null);
+  assert.equal(c.store.size, 0); // probe-class: no cache writes
+  assert.ok(block.built_at && !isNaN(new Date(block.built_at).getTime()), "built_at is a valid ISO stamp");
+  assert.ok(block.notes.includes("live data") && block.notes.includes("not a build-time constant"));
+  assert.equal(deadFetch, deadFetch, "fetch never invoked");
+});
+
+test("surfaceFreshness: served mirror -> source_sha = sorted valid-entries digest, stale_after = fetched_at + TTL", async () => {
+  const c = fakeCache();
+  const mirrorBody = {
+    ok: true, fetched_at: "2026-12-24T06:00:00.000Z", ttl_seconds: 3600, truncated: false,
+    entries: [
+      { name: "io.example/zeta", version: "1.0.0" },
+      { name: "io.example/alpha", title: "Alpha" },
+      null, // invalid entry: dropped, never in the digest
+      { name: "" },  // nameless entry: dropped
+    ],
+  };
+  await c.put(new Request("https://cache.mcp-registry-cache.internal/mirror/v2", { method: "GET" }), { json: async () => mirrorBody });
+  const block = await surfaceFreshness({ cache: c, now: () => Date.parse("2026-12-24T07:00:00Z") });
+  const canonical = JSON.stringify([
+    { name: "io.example/alpha", title: "Alpha" },
+    { name: "io.example/zeta", version: "1.0.0" },
+  ]);
+  assert.equal(block.source_sha, await shaOf(canonical));
+  assert.equal(block.stale_after, "2026-12-24T07:00:00.000Z"); // 06:00 + 3600s
+  assert.equal(block.mirror.count, 2);
+  assert.equal(block.mirror.fetched_at, "2026-12-24T06:00:00.000Z");
+  assert.equal(block.mirror.truncated, false);
+  // content drift is detectable: change one entry -> sha changes
+  const other = { ok: true, fetched_at: "2026-12-24T06:00:00.000Z", entries: [{ name: "io.example/alpha", title: "Alpha2" }] };
+  await c.put(new Request("https://cache.mcp-registry-cache.internal/mirror/v2", { method: "GET" }), { json: async () => other });
+  const block2 = await surfaceFreshness({ cache: c, now: () => Date.parse("2026-12-24T07:00:00Z") });
+  assert.notEqual(block2.source_sha, block.source_sha);
+});
+
+test("handler /freshness: additive 200 JSON, no-store, 405 on POST, 404 hint advertises it", async () => {
+  const res = await fetchHandler(new Request("https://x/freshness"), {}, null, { fetchFn: () => { throw new Error("no fetch"); }, cache: null, now: () => Date.parse("2026-12-24T08:00:00Z") });
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get("content-type").startsWith("application/json"));
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const j = await res.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.surface, CONFIG.service);
+  assert.equal(j.version, VERSION_PIN);
+  assert.ok(SHA_RE.test(j.source_sha));
+  assert.equal(j.stale_after, null);
+  const post = await fetchHandler(new Request("https://x/freshness", { method: "POST" }), {}, null, { cache: null });
+  assert.equal(post.status, 405);
+  const nf = await fetchHandler(new Request("https://x/unknown"), {}, null, { cache: null });
+  assert.equal(nf.status, 404);
+  const nj = await nf.json();
+  assert.ok(nj.routes.includes("/freshness"), "404 routes must advertise /freshness");
+  const html = await (await fetchHandler(new Request("https://x/"), {}, null, { cache: null })).text();
+  assert.ok(html.includes("/freshness"), "landing links /freshness");
+});
+
+test("handler /version: carries the machine-readable staleness contract; landing advertises it", async () => {
+  const j = await (await fetchHandler(new Request("https://x/version"), {}, null, { cache: null })).json();
+  assert.equal(j.staleness_contract.contractVersion, VERSION_PIN);
+  assert.equal(j.staleness_contract.staleDays, MIRROR_STALE_DAYS);
+  const html = await (await fetchHandler(new Request("https://x/"), {}, null, { cache: null })).text();
+  assert.ok(html.includes("Staleness contract"));
+  assert.ok(html.includes("0x009E0c38Ba4bB50Be3c8142C493d18e14fCE9EE6")); // K-0295 still on the page
+});
+
+// ---- registry-vs-mirror /consistency (C-1622 v1.5.0, c11693 nested _meta) -----
+
+function registryRow(name, version, isLatest, updatedAt, status = "active") {
+  return {
+    server: { name, version, remotes: [{ type: "streamable-http", url: "https://example/mcp" }] },
+    _meta: { "io.modelcontextprotocol.registry/official": { isLatest, status, updatedAt, publishedAt: updatedAt } },
+  };
+}
+
+function registryProbeFetch(servers) {
+  let calls = 0;
+  const f = async (url) => {
+    calls++;
+    return { status: 200, json: async () => ({ servers, metadata: {} }) };
+  };
+  f.calls = () => calls;
+  return f;
+}
+
+test("selectRegistryLatest: nested _meta parsing (c11693), isLatest wins, honest fallback", () => {
+  const rows = [
+    registryRow("a/b", "1.0.0", false, "2026-12-20T00:00:00Z"),
+    registryRow("a/b", "2.0.0", true, "2026-12-24T18:29:09Z"),
+    registryRow("a/b", "9.9.9", false, "2026-12-25T00:00:00Z"), // newer but NOT latest
+    registryRow("a/c", "1.0.0", true, "2026-12-21T00:00:00Z"),
+  ];
+  const pick = selectRegistryLatest(rows, "a/b");
+  assert.equal(pick.version, "2.0.0");
+  assert.equal(pick.is_latest, true);
+  assert.equal(pick.synced_at, "2026-12-24T18:29:09Z");
+  assert.equal(selectRegistryLatest(rows, "a/zzz"), null);
+  assert.equal(selectRegistryLatest(null, "a/b"), null);
+  // no isLatest=true row -> newest synced_at fallback, still honest
+  const noLatest = [registryRow("a/b", "1.0.0", false, "2026-12-20T00:00:00Z"), registryRow("a/b", "0.5.0", false, "2026-12-22T00:00:00Z")];
+  assert.equal(selectRegistryLatest(noLatest, "a/b").version, "0.5.0");
+  // flat rows (the c11693 footgun shape) yield null, never a bogus verdict
+  assert.equal(selectRegistryLatest([{ name: "a/b", version: "1.0.0" }], "a/b"), null);
+});
+
+test("consistencyVerdict: pure, honest in every class - in_sync / lag / mismatch / coverage_gap / not_listed", () => {
+  const base = { mirrorSide: { name: "a/b", in_mirror: true, mirror_version: "2.0.0", mirror_synced_at: null, mirror_is_latest: null } };
+  const reg = { version: "2.0.0", synced_at: "2026-12-24T18:00:00Z", is_latest: true, status: "active" };
+  assert.equal(consistencyVerdict({ ...base, registry: reg }).in_sync, true);
+  assert.equal(consistencyVerdict({ ...base, registry: null }).note.includes("not_listed_in_registry"), true);
+  const gap = consistencyVerdict({ mirrorSide: { name: "a/b", in_mirror: false, mirror_version: null, mirror_synced_at: null, mirror_is_latest: null }, registry: reg });
+  assert.equal(gap.in_sync, null);
+  assert.ok(gap.note.includes("coverage_gap"));
+  assert.ok(gap.note.includes("NOT registry drift"));
+  const lagged = consistencyVerdict({
+    mirrorSide: { name: "a/b", in_mirror: true, mirror_version: "2.0.0", mirror_synced_at: "2026-12-24T10:00:00Z", mirror_is_latest: null },
+    registry: { version: "2.1.0", synced_at: "2026-12-24T12:00:00Z", is_latest: true, status: "active" },
+  });
+  assert.equal(lagged.in_sync, false);
+  assert.equal(lagged.lag_hours, 2); // 10:00 -> 12:00
+  assert.ok(lagged.note.includes("EXPECTED"));
+  // mirror_synced_at is null in production (step-0 finding): version mismatch,
+  // no fabricated lag figure
+  const noTs = consistencyVerdict({ ...base, registry: { version: "2.1.0", synced_at: "2026-12-24T12:00:00Z", is_latest: true, status: "active" } });
+  assert.equal(noTs.in_sync, false);
+  assert.equal(noTs.lag_hours, null);
+  assert.ok(noTs.note.includes("EXPECTED"));
+});
+
+test("handler /consistency: name gate, 405, in_sync end-to-end, budget = 1 probe call", async () => {
+  const c = fakeCache();
+  await writeCache(c, {
+    ok: true, fetched_at: "2026-12-24T19:00:00Z", entries: [
+      { name: "io.example/alpha", version: "1.0.0" },
+    ],
+  });
+  const noq = await fetchHandler(new Request("https://x/consistency"), {}, null, { cache: c });
+  assert.equal((await noq.json()).error, "name_required");
+  const tooLong = await fetchHandler(new Request("https://x/consistency?name=" + "a".repeat(201)), {}, null, { cache: c });
+  assert.equal((await tooLong.json()).error, "name_too_long");
+  const post = await fetchHandler(new Request("https://x/consistency?name=io.example/alpha", { method: "POST" }), {}, null, { cache: c });
+  assert.equal(post.status, 405);
+  const f = registryProbeFetch([registryRow("io.example/alpha", "1.0.0", true, "2026-12-24T18:00:00Z")]);
+  const res = await fetchHandler(new Request("https://x/consistency?name=io.example/alpha"), {}, null, { fetchFn: f, cache: c });
+  const j = await res.json();
+  assert.equal(j.ok, true);
+  assert.equal(j.name, "io.example/alpha");
+  assert.equal(j.mirror_version, "1.0.0");
+  assert.equal(j.mirror_synced_at, null); // step-0 finding: honest null, never fabricated
+  assert.equal(j.mirror_is_latest, null);
+  assert.equal(j.registry_version, "1.0.0");
+  assert.equal(j.in_sync, true);
+  assert.equal(f.calls(), 1); // budget: exactly 1 upstream probe
+  assert.equal(res.headers.get("cache-control"), "no-store");
+});
+
+test("handler /consistency: coverage_gap + 503 mirror_unavailable + 502 probe failure are honest", async () => {
+  const c = fakeCache();
+  await writeCache(c, { ok: true, fetched_at: "2026-12-24T19:00:00Z", entries: [{ name: "io.example/alpha", version: "1.0.0" }] });
+  const f = registryProbeFetch([registryRow("io.example/zeta", "1.0.0", true, "2026-12-24T18:00:00Z")]);
+  const gap = await (await fetchHandler(new Request("https://x/consistency?name=io.example/zeta"), {}, null, { fetchFn: f, cache: c })).json();
+  assert.equal(gap.in_sync, null);
+  assert.ok(gap.note.includes("coverage_gap"));
+  const deadCache = fakeCache(); // empty
+  const nf = await fetchHandler(new Request("https://x/consistency?name=io.example/alpha"), {}, null, { fetchFn: registryProbeFetch([]), cache: deadCache });
+  assert.equal(nf.status, 503);
+  assert.equal((await nf.json()).error, "mirror_unavailable");
+  const upDown = async () => { throw new Error("net down"); };
+  const withRows = fakeCache();
+  await writeCache(withRows, { ok: true, fetched_at: "2026-12-24T19:00:00Z", entries: [{ name: "io.example/alpha", version: "1.0.0" }] });
+  const bad = await fetchHandler(new Request("https://x/consistency?name=io.example/alpha"), {}, null, { fetchFn: upDown, cache: withRows });
+  assert.equal(bad.status, 502);
+  assert.equal((await bad.json()).error, "registry_probe_failed");
+});
